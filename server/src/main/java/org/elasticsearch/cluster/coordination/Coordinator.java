@@ -265,6 +265,9 @@ public class Coordinator extends AbstractLifecycleComponent implements ClusterSt
         this.singleNodeClusterSeedHostsCheckInterval = SINGLE_NODE_CLUSTER_SEED_HOSTS_CHECK_INTERVAL_SETTING.get(settings);
         this.random = random;
         this.electionSchedulerFactory = new ElectionSchedulerFactory(settings, random, transportService.getThreadPool());
+        /**
+        * 这里的create实际上是调用了 {@link StatefulPreVoteCollector} 的构造函数
+        */
         this.preVoteCollector = preVoteCollectorFactory.create(
             transportService,
             this::startElection,
@@ -306,6 +309,7 @@ public class Coordinator extends AbstractLifecycleComponent implements ClusterSt
             transportService,
             this::getFoundPeers,
             this::isInitialConfigurationSet,
+            // 将this::setInitialConfiguration传到ClusterBootstrapService中，accept时会调用这个方法
             this::setInitialConfiguration
         );
         this.lagDetector = new LagDetector(
@@ -542,16 +546,27 @@ public class Coordinator extends AbstractLifecycleComponent implements ClusterSt
         }
     }
 
+    /**
+     * 为新选举生成任期号 - Raft算法的核心机制
+     * 任期号必须严格递增，确保选举的时序正确性
+     *
+     * @return 新的任期号，比当前任期和已见过的最大任期都要大
+     */
     private long getTermForNewElection() {
         assert Thread.holdsLock(mutex);
         return Math.max(getCurrentTerm(), maxTermSeen) + 1;
     }
 
+    /**
+     * 启动选举过程 - 这是集群master选举的核心入口点
+     * 只有处于CANDIDATE状态的节点才能发起选举
+     */
     private void startElection() {
         synchronized (mutex) {
             // The preVoteCollector is only active while we are candidate, but it does not call this method with synchronisation, so we have
             // to check our mode again here.
             if (mode == Mode.CANDIDATE) {
+                // 1. 验证本地节点是否有资格赢得选举
                 final var nodeEligibility = localNodeMayWinElection(getLastAcceptedState(), electionStrategy);
                 if (nodeEligibility.mayWin() == false) {
                     assert nodeEligibility.reason().isEmpty() == false;
@@ -563,8 +578,11 @@ public class Coordinator extends AbstractLifecycleComponent implements ClusterSt
                     return;
                 }
 
+                // 2. 为新选举生成更高的任期号 (Term)
                 final var electionTerm = getTermForNewElection();
                 logger.debug("starting election for {} in term {}", getLocalNode(), electionTerm);
+
+                // 3. 向所有已发现的节点广播选举请求
                 broadcastStartJoinRequest(getLocalNode(), electionTerm, getDiscoveredNodes());
             }
         }
@@ -864,6 +882,12 @@ public class Coordinator extends AbstractLifecycleComponent implements ClusterSt
         }
     }
 
+    /**
+     * 转换节点状态为CANDIDATE (候选者) - 选举流程的重要步骤
+     * 这会启动选举相关的各种服务和检查器，准备进行master选举
+     *
+     * @param method 调用此方法的原因，用于日志记录
+     */
     void becomeCandidate(String method) {
         assert Thread.holdsLock(mutex) : "Coordinator mutex not held";
         logger.debug(
@@ -876,26 +900,37 @@ public class Coordinator extends AbstractLifecycleComponent implements ClusterSt
 
         if (mode != Mode.CANDIDATE) {
             final Mode prevMode = mode;
+            // 1. 状态转换为候选者模式
             mode = Mode.CANDIDATE;
+
+            // 2. 清理之前的状态和发布过程
             cancelActivePublication("become candidate: " + method);
             joinAccumulator.close(mode);
             joinAccumulator = joinHelper.new CandidateJoinAccumulator();
 
+            // 3. 激活节点发现机制，开始寻找集群中的其他节点
             peerFinder.activate(coordinationState.get().getLastAcceptedState().nodes());
+            // 4. 启动集群形成失败帮助器，监控集群形成状态
             clusterFormationFailureHelper.start();
 
+            // 5. 停止leader相关服务，因为不再是leader
             leaderHeartbeatService.stop();
             leaderChecker.setCurrentNodes(DiscoveryNodes.EMPTY_NODES);
             leaderChecker.updateLeader(null);
 
+            // 6. 清理followers检查器，更新响应状态
             followersChecker.clearCurrentNodes();
             followersChecker.updateFastResponseState(getCurrentTerm(), mode);
+
+            // 7. 清理滞后检测器的追踪节点
             lagDetector.clearTrackedNodes();
 
+            // 如果之前是leader，执行清理操作
             if (prevMode == Mode.LEADER) {
                 cleanMasterService();
             }
 
+            // 更新集群状态，添加no-master阻塞
             if (applierState.nodes().getMasterNodeId() != null) {
                 applierState = clusterStateWithNoMasterBlock(applierState);
                 clusterApplier.onNewClusterState("becoming candidate: " + method, () -> applierState, ActionListener.noop());
@@ -903,6 +938,7 @@ public class Coordinator extends AbstractLifecycleComponent implements ClusterSt
         }
 
         updateSingleNodeClusterChecker();
+        // 更新预投票收集器，准备选举
         preVoteCollector.update(getPreVoteResponse(), null);
     }
 
@@ -1063,16 +1099,32 @@ public class Coordinator extends AbstractLifecycleComponent implements ClusterSt
         }
     }
 
+    /**
+     * 启动Coordinator - 这是集群协调器的核心初始化方法
+     * 负责初始化协调状态、节点发现、集群状态等关键组件
+     * 这是集群启动和master选举准备阶段的关键入口点
+     */
     @Override
     protected void doStart() {
         synchronized (mutex) {
+            // 1. 初始化协调状态
             CoordinationState.PersistedState persistedState = persistedStateSupplier.get();
             coordinationState.set(new CoordinationState(getLocalNode(), persistedState, electionStrategy));
+
+            // 2. 设置当前Term
             peerFinder.setCurrentTerm(getCurrentTerm());
+
+            // 3. 启动配置的主机解析器
             configuredHostsResolver.start();
+
+            // 4. 获取最后接受的集群状态
             final ClusterState lastAcceptedState = coordinationState.get().getLastAcceptedState();
+
+            // 5. 记录引导状态
             clusterBootstrapService.logBootstrapState(lastAcceptedState.metadata());
             final VotingConfiguration votingConfiguration = lastAcceptedState.getLastCommittedConfiguration();
+
+            // 6. 检查单节点发现模式
             if (singleNodeDiscovery
                 && votingConfiguration.isEmpty() == false
                 && votingConfiguration.hasQuorum(Collections.singleton(getLocalNode().getId())) == false) {
@@ -1091,6 +1143,8 @@ public class Coordinator extends AbstractLifecycleComponent implements ClusterSt
             if (lastAcceptedState.metadata().clusterUUIDCommitted()) {
                 metadata.clusterUUID(lastAcceptedState.metadata().clusterUUID()).clusterUUIDCommitted(true);
             }
+
+            // 7. 构建初始集群状态
             ClusterState initialState = ClusterState.builder(ClusterName.CLUSTER_NAME_SETTING.get(settings))
                 .blocks(
                     ClusterBlocks.builder()
@@ -1101,6 +1155,8 @@ public class Coordinator extends AbstractLifecycleComponent implements ClusterSt
                 .putCompatibilityVersions(getLocalNode().getId(), compatibilityVersions)
                 .metadata(metadata)
                 .build();
+
+            // 8. 设置初始状
             applierState = initialState;
             clusterApplier.setInitialState(initialState);
         }
@@ -1116,10 +1172,19 @@ public class Coordinator extends AbstractLifecycleComponent implements ClusterSt
         );
     }
 
+    /**
+     * 启动初始加入过程 - 节点启动后触发master选举的入口点
+     * 这会立即将节点转换为候选者状态，并开始集群引导过程
+     * 在Node.start()中被调用，是集群初始化选举的关键触发点
+     */
     public void startInitialJoin() {
         synchronized (mutex) {
+            // 转换为候选者状态，开始寻找或等待master节点
             becomeCandidate("startInitialJoin");
         }
+
+        // 调度集群引导，处理集群的自动发现和形成
+        // setInitialConfiguration -> startElectionScheduler -> startElection
         clusterBootstrapService.scheduleUnconfiguredBootstrap();
     }
 
@@ -1776,21 +1841,29 @@ public class Coordinator extends AbstractLifecycleComponent implements ClusterSt
         }
     }
 
+    /**
+     * 启动选举调度器 - 管理预投票轮次的定时触发
+     * 这是两阶段选举机制的第一阶段：预投票阶段
+     */
     private void startElectionScheduler() {
         assert Thread.holdsLock(mutex) : "Coordinator mutex not held";
         assert electionScheduler == null : electionScheduler;
 
+        // 只有master-eligible节点才能参与选举
         if (getLocalNode().isMasterNode() == false) {
             return;
         }
 
         final TimeValue gracePeriod = TimeValue.ZERO;
+        // 创建选举调度器，定时触发预投票过程
         electionScheduler = electionSchedulerFactory.startElectionScheduler(gracePeriod, new Runnable() {
             @Override
             public void run() {
                 synchronized (mutex) {
                     if (mode == Mode.CANDIDATE) {
                         final ClusterState lastAcceptedState = coordinationState.get().getLastAcceptedState();
+
+                        // 1. 检查节点选举资格
                         final var nodeEligibility = localNodeMayWinElection(lastAcceptedState, electionStrategy);
                         if (nodeEligibility.mayWin() == false) {
                             assert nodeEligibility.reason().isEmpty() == false;
@@ -1802,15 +1875,20 @@ public class Coordinator extends AbstractLifecycleComponent implements ClusterSt
                             return;
                         }
 
+                        // 2. 检查节点健康状态
                         final StatusInfo statusInfo = nodeHealthService.getHealth();
                         if (statusInfo.getStatus() == UNHEALTHY) {
                             logger.debug("skip prevoting as local node is unhealthy: [{}]", statusInfo.getInfo());
                             return;
                         }
 
+                        // 3. 关闭之前的预投票轮次
                         if (prevotingRound != null) {
                             prevotingRound.close();
                         }
+
+                        // 4. 启动新的预投票轮次
+                        // 里面会通过StatefulPreVoteCollector调用到startElection
                         prevotingRound = preVoteCollector.start(lastAcceptedState, getDiscoveredNodes());
                     }
                 }

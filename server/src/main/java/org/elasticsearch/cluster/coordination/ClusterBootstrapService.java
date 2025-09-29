@@ -239,14 +239,29 @@ public class ClusterBootstrapService implements Coordinator.PeerFinderListener {
         ).collect(Collectors.toSet());
     }
 
+    /**
+     * 启动集群引导过程 - 集群形成的核心入口点
+     *
+     * 此方法负责创建初始投票配置并启动集群引导过程。它将已发现的节点和
+     * 未满足的配置要求组合成一个投票配置，确保集群能够安全地启动。
+     *
+     * @param discoveryNodes 已发现的master-eligible节点集合
+     * @param unsatisfiedRequirements 配置中要求但尚未找到的节点名称列表
+     */
     private void startBootstrap(Set<DiscoveryNode> discoveryNodes, List<String> unsatisfiedRequirements) {
+        // 断言：确保所有发现的节点都是master-eligible的
         assert discoveryNodes.stream().allMatch(DiscoveryNode::isMasterNode) : discoveryNodes;
+        // 断言：确保未满足的要求数量少于已发现的节点数量（维持法定人数）
         assert unsatisfiedRequirements.size() < discoveryNodes.size() : discoveryNodes + " smaller than " + unsatisfiedRequirements;
+
+        // 使用原子操作确保引导过程只执行一次，避免重复引导
         if (bootstrappingPermitted.compareAndSet(true, false)) {
             doBootstrap(
                 new VotingConfiguration(
                     Stream.concat(
+                        // 将已发现节点的ID添加到投票配置中
                         discoveryNodes.stream().map(DiscoveryNode::getId),
+                        // 为未找到的节点创建占位符ID，允许部分节点缺失时也能形成集群
                         unsatisfiedRequirements.stream().map(s -> BOOTSTRAP_PLACEHOLDER_PREFIX + s)
                     ).collect(Collectors.toSet())
                 )
@@ -254,17 +269,38 @@ public class ClusterBootstrapService implements Coordinator.PeerFinderListener {
         }
     }
 
+    /**
+     * 检查给定的节点ID是否为引导占位符
+     *
+     * 引导占位符用于表示在配置中要求但尚未发现的节点，
+     * 允许集群在部分节点缺失的情况下也能启动。
+     *
+     * @param nodeId 要检查的节点ID
+     * @return 如果是占位符节点ID则返回true，否则返回false
+     */
     public static boolean isBootstrapPlaceholder(String nodeId) {
         return nodeId.startsWith(BOOTSTRAP_PLACEHOLDER_PREFIX);
     }
 
+    /**
+     * 执行集群引导的实际操作
+     *
+     * 此方法通过调用votingConfigurationConsumer（实际上是Coordinator.setInitialConfiguration）
+     * 来设置集群的初始投票配置。如果引导失败，会在10秒后自动重试。
+     *
+     * @param votingConfiguration 包含真实节点ID和占位符ID的投票配置
+     */
     private void doBootstrap(VotingConfiguration votingConfiguration) {
+        // 断言：确保只有master-eligible节点才能执行引导操作
         assert transportService.getLocalNode().isMasterNode();
 
         try {
+            // 调用Coordinator.setInitialConfiguration()设置初始配置并启动选举
             votingConfigurationConsumer.accept(votingConfiguration);
         } catch (Exception e) {
+            // 如果引导失败，记录警告并安排重试
             logger.warn(() -> "exception when bootstrapping with " + votingConfiguration + ", rescheduling", e);
+            // 10秒后重新尝试引导，确保集群最终能够成功启动
             transportService.getThreadPool()
                 .scheduleUnlessShuttingDown(TimeValue.timeValueSeconds(10), transportService.getThreadPool().generic(), new Runnable() {
                     @Override

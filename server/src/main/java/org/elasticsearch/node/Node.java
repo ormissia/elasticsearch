@@ -354,6 +354,7 @@ public class Node implements Closeable {
         clusterService.addStateApplier(transportService.getTaskManager());
         // start after transport service so the local disco is known
         coordinator.start(); // start before cluster service so that it can set initial state on ClusterApplierService
+                             // 启动协调器，在集群服务之前启动以便在 ClusterApplierService 上设置初始状态
         clusterService.start();
         assert clusterService.localNode().equals(localNodeFactory.getNode())
             : "clusterService has a different local node than the factory provided";
@@ -363,31 +364,45 @@ public class Node implements Closeable {
          * start it here after the clusterService and transportService have been started.
          */
         injector.getInstance(CoordinationDiagnosticsService.class).start();
+        // 启动初始集群加入过程，开始寻找和加入集群中的其他节点
         coordinator.startInitialJoin();
+
+        // ============= 1. 等待初始集群状态 =============
+        // 获取初始状态超时配置（默认30秒），用于控制等待集群状态的最大时间
         final TimeValue initialStateTimeout = INITIAL_STATE_TIMEOUT_SETTING.get(settings());
+        // 配置节点和集群ID状态监听器，用于跟踪节点在集群中的状态
         configureNodeAndClusterIdStateListener(clusterService);
 
+        // 如果配置了初始状态超时时间（大于0），则等待集群状态稳定
         if (initialStateTimeout.millis() > 0) {
             final ThreadPool thread = injector.getInstance(ThreadPool.class);
+            // 获取当前集群状态
             ClusterState clusterState = clusterService.state();
+            // 创建集群状态观察者，用于监听集群状态变化
             ClusterStateObserver observer = new ClusterStateObserver(clusterState, clusterService, null, logger, thread.getThreadContext());
 
+            // 如果当前集群状态中没有master节点，则等待master选举完成
             if (clusterState.nodes().getMasterNodeId() == null) {
                 logger.debug("waiting to join the cluster. timeout [{}]", initialStateTimeout);
+                // 使用CountDownLatch来同步等待集群状态变化
                 final CountDownLatch latch = new CountDownLatch(1);
+                // 注册集群状态变化监听器
                 observer.waitForNextChange(new ClusterStateObserver.Listener() {
                     @Override
                     public void onNewClusterState(ClusterState state) {
+                        // 当集群状态发生变化时，释放等待锁
                         latch.countDown();
                     }
 
                     @Override
                     public void onClusterServiceClose() {
+                        // 当集群服务关闭时，释放等待锁
                         latch.countDown();
                     }
 
                     @Override
                     public void onTimeout(TimeValue timeout) {
+                        // 等待超时时，记录警告日志并释放等待锁
                         logger.warn(
                             "timed out after [{}={}] while waiting for initial discovery state; for troubleshooting guidance see [{}]",
                             INITIAL_STATE_TIMEOUT_SETTING.getKey(),
@@ -396,16 +411,19 @@ public class Node implements Closeable {
                         );
                         latch.countDown();
                     }
-                }, state -> state.nodes().getMasterNodeId() != null, initialStateTimeout);
+                }, state -> state.nodes().getMasterNodeId() != null, initialStateTimeout); // 等待条件：master节点不为空
 
                 try {
+                    // 阻塞等待直到集群状态变化、超时或被中断
                     latch.await();
                 } catch (InterruptedException e) {
+                    // 如果等待被中断，重新设置中断标志并抛出异常
                     Thread.currentThread().interrupt();
                     throw new ElasticsearchTimeoutException("Interrupted while waiting for initial discovery state");
                 }
             }
         }
+        // ============= 等待初始集群状态完成 =============
 
         injector.getInstance(HttpServerTransport.class).start();
 
