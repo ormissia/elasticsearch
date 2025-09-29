@@ -58,6 +58,20 @@ public class QueryPhase {
 
     private QueryPhase() {}
 
+    /**
+     * 🎯 搜索执行调用链第11层 - QueryPhase.execute()
+     *
+     * 【调用链位置】
+     * 10. SearchService.loadOrExecuteQueryPhase()
+     * 11. QueryPhase.execute()               ← 当前位置
+     * 12. QueryPhase.executeQuery() → addCollectorsAndSearch() → 下一层
+     *
+     * 这是Elasticsearch查询阶段的入口点，负责：
+     * 1. 根据搜索类型选择执行策略（普通/Rank搜索）
+     * 2. 调用executeQuery()或executeRank()
+     *
+     * 最终调用: executeQuery(searchContext) 或 executeRank(searchContext)
+     */
     public static void execute(SearchContext searchContext) throws QueryPhaseExecutionException {
         if (searchContext.queryPhaseRankShardContext() == null) {
             if (searchContext.request().source() != null && searchContext.request().source().rankBuilder() != null) {
@@ -124,6 +138,22 @@ public class QueryPhase {
         }
     }
 
+    /**
+     * 🎯 搜索执行调用链第12层A - QueryPhase.executeQuery()
+     *
+     * 【调用链位置】
+     * 11. QueryPhase.execute()
+     * 12A. QueryPhase.executeQuery()          ← 当前位置
+     * 13. QueryPhase.addCollectorsAndSearch() → 下一层
+     *
+     * 正常搜索执行路径，负责：
+     * 1. 处理纯提示搜索情况
+     * 2. 预处理聚合
+     * 3. 调用addCollectorsAndSearch执行真正的Lucene搜索
+     * 4. 处理Rescore和Suggest
+     *
+     * 最终调用: addCollectorsAndSearch(searchContext)
+     */
     static void executeQuery(SearchContext searchContext) throws QueryPhaseExecutionException {
         if (searchContext.hasOnlySuggest()) {
             SuggestPhase.execute(searchContext);
@@ -152,6 +182,23 @@ public class QueryPhase {
     /**
      * In a package-private method so that it can be tested without having to
      * wire everything (mapperService, etc.)
+     */
+    /**
+     * 🎯 搜索执行调用链第13层 - QueryPhase.addCollectorsAndSearch()
+     *
+     * 【调用链位置】
+     * 12A. QueryPhase.executeQuery()
+     * 13. QueryPhase.addCollectorsAndSearch() ← 当前位置
+     * 14. ContextIndexSearcher.search()      → 下一层
+     *
+     * 这是与Lucene直接交互的关键方法，负责：
+     * 1. 获取ContextIndexSearcher（ES对Lucene IndexSearcher的封装）
+     * 2. 处理滚动搜索上下文和查询优化
+     * 3. 创建CollectorManager管理结果收集
+     * 4. 设置超时检查
+     * 5. 调用searcher.search()执行Lucene搜索
+     *
+     * 最终调用: searcher.search(query, collectorManager) [第14层]
      */
     static void addCollectorsAndSearch(SearchContext searchContext) throws QueryPhaseExecutionException {
         final ContextIndexSearcher searcher = searchContext.searcher();
@@ -209,6 +256,9 @@ public class QueryPhase {
                 searcher.addQueryCancellation(timeoutRunnable);
             }
 
+            // 🔗 调用链跳转: addCollectorsAndSearch() → searcher.search()
+            // 下一层: ContextIndexSearcher.search() [第14层]
+            // 这里是与Lucene直接交互的关键调用点！
             QueryPhaseResult queryPhaseResult = searcher.search(query, collectorManager);
             if (searchContext.getProfilers() != null) {
                 searchContext.getProfilers().getCurrentQueryProfiler().setCollectorResult(queryPhaseResult.collectorResult());

@@ -328,17 +328,62 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
         }
     }
 
+    /**
+     * 🎯 搜索执行调用链第1层 - doExecute()
+     *
+     * 【完整调用链路径】
+     * 1. TransportSearchAction.doExecute()        ← 当前位置
+     * 2. TransportSearchAction.executeRequest()
+     * 3. AsyncSearchActionProvider.runNewSearchPhase()
+     * 4. SearchQueryThenFetchAsyncAction.start()
+     * 5. AbstractSearchAsyncAction.executePhase() → run()
+     * 6. SearchTransportService.sendExecuteQuery()
+     * 7. [网络传输到目标分片节点]
+     * 8. SearchService.executeQueryPhase() [Handler处理器]
+     * 9. SearchService.loadOrExecuteQueryPhase()
+     * 10. QueryPhase.execute()
+     * 11. QueryPhase.addCollectorsAndSearch()
+     * 12. ContextIndexSearcher.search()
+     * 13. super.search() → Lucene IndexSearcher
+     *
+     * 这是所有搜索请求的起始方法，将HTTP REST请求转换为内部Transport Action执行
+     * 主要职责：
+     * 1. 将Task转换为SearchTask
+     * 2. 包装ActionListener为SearchResponseActionListener（用于遥测和指标收集）
+     * 3. 创建AsyncSearchActionProvider作为搜索阶段提供器
+     * 4. 委托给executeRequest进行实际的搜索逻辑处理
+     */
     @Override
     protected void doExecute(Task task, SearchRequest searchRequest, ActionListener<SearchResponse> listener) {
         executeRequest((SearchTask) task, searchRequest, new SearchResponseActionListener(listener), AsyncSearchActionProvider::new);
     }
 
+    /**
+     * 🎯 搜索执行调用链第2层 - executeRequest()
+     *
+     * 【调用链位置】
+     * 1. TransportSearchAction.doExecute()
+     * 2. TransportSearchAction.executeRequest()   ← 当前位置
+     * 3. AsyncSearchActionProvider.runNewSearchPhase() → 下一层
+     *
+     * 这是搜索执行的核心协调方法，负责：
+     * 1. 初始化和状态检查
+     * 2. 索引解析和权限验证
+     * 3. 根据集群配置选择执行路径（本地/跨集群）
+     * 4. 查询重写和优化
+     *
+     * 最终调用: searchPhaseProvider.runNewSearchPhase()
+     */
     void executeRequest(
         SearchTask task,
         SearchRequest original,
         ActionListener<SearchResponse> listener,
         Function<ActionListener<SearchResponse>, SearchPhaseProvider> searchPhaseProvider
     ) {
+        // ========== 1. 初始化和时间跟踪 ==========
+        // 创建时间提供器：用于性能监控和超时控制
+        // - absoluteStartMillis: 真实时钟时间，用于索引名称日期解析
+        // - relativeStartNanos: 相对时钟时间，用于精确的耗时计算
         final long relativeStartNanos = System.nanoTime();
         final SearchTimeProvider timeProvider = new SearchTimeProvider(
             original.getOrCreateAbsoluteStartMillis(),
@@ -346,12 +391,20 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
             System::nanoTime
         );
 
+        // ========== 2. 集群状态获取和权限检查 ==========
+        // 获取当前集群状态快照
         final ClusterState clusterState = clusterService.state();
+        // 检查全局读取权限，如果集群被阻塞则抛出异常
         clusterState.blocks().globalBlockedRaiseException(projectResolver.getProjectId(), ClusterBlockLevel.READ);
 
+        // ========== 3. 索引解析 ==========
+        // 将项目级集群状态包装为ProjectState
         ProjectState projectState = projectResolver.getProjectState(clusterState);
         final ResolvedIndices resolvedIndices;
+
+        // 根据是否使用Point-in-Time采用不同的索引解析策略
         if (original.pointInTimeBuilder() != null) {
+            // PIT搜索：使用预先创建的搜索上下文，确保搜索一致性
             resolvedIndices = ResolvedIndices.resolveWithPIT(
                 original.pointInTimeBuilder(),
                 original.indicesOptions(),
@@ -359,6 +412,7 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
                 namedWriteableRegistry
             );
         } else {
+            // 常规搜索：实时解析索引表达式（支持通配符、别名、日期数学表达式）
             resolvedIndices = ResolvedIndices.resolveWithIndicesRequest(
                 original,
                 projectState.metadata(),
@@ -366,15 +420,21 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
                 remoteClusterService,
                 timeProvider.absoluteStartMillis()
             );
+            // 检查是否搜索已冻结的索引，发出弃用警告
             frozenIndexCheck(resolvedIndices);
         }
 
+        // ========== 4. 查询重写回调监听器 ==========
+        // 创建重写完成后的回调监听器，处理三种执行路径分支
         ActionListener<SearchRequest> rewriteListener = listener.delegateFailureAndWrap((delegate, rewritten) -> {
+            // 跨集群搜索版本兼容性检查
             if (ccsCheckCompatibility) {
                 checkCCSVersionCompatibility(rewritten);
             }
 
+            // ========== 执行路径分支决策 ==========
             if (resolvedIndices.getRemoteClusterIndices().isEmpty()) {
+                // 路径1：纯本地搜索 - 所有目标索引都在本地集群
                 executeLocalSearch(
                     task,
                     timeProvider,
@@ -385,6 +445,10 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
                     searchPhaseProvider.apply(delegate)
                 );
             } else {
+                // 路径2&3：跨集群搜索 (CCS - Cross Cluster Search)
+                // 涉及本地集群和一个或多个远程集群的搜索
+
+                // ========== CCS 遥测数据收集 ==========
                 if (delegate instanceof TelemetryListener tl) {
                     tl.setRemotes(resolvedIndices.getRemoteClusterIndices().size());
                     if (task.isAsync()) {
@@ -394,7 +458,7 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
                         tl.setFeature(CCSUsageTelemetry.PIT_FEATURE);
                     }
                     tl.setClient(task);
-                    // Check if any of the index patterns are wildcard patterns
+                    // 检查是否使用了通配符模式
                     var localIndices = resolvedIndices.getLocalIndices();
                     if (localIndices != null && Arrays.stream(localIndices.indices()).anyMatch(Regex::isSimpleMatchPattern)) {
                         tl.setFeature(CCSUsageTelemetry.WILDCARD_FEATURE);
@@ -407,25 +471,37 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
                     }
                 }
                 final TaskId parentTaskId = task.taskInfo(clusterService.localNode().getId(), false).taskId();
+
+                // ========== CCS 执行策略选择 ==========
                 if (shouldMinimizeRoundtrips(rewritten)) {
+                    // 路径2：最小化网络往返 (minimize_roundtrips=true)
+                    // 优化策略：在各个集群内部完成部分聚合，减少网络传输
                     if (delegate instanceof TelemetryListener tl) {
                         tl.setFeature(CCSUsageTelemetry.MRT_FEATURE);
                     }
+
+                    // 构建聚合上下文（如果查询包含聚合）
                     final AggregationReduceContext.Builder aggregationReduceContextBuilder = rewritten.source() != null
                         && rewritten.source().aggregations() != null
                             ? searchService.aggReduceContextBuilder(task::isCancelled, rewritten.source().aggregations())
                             : null;
+
+                    // 创建集群信息对象，标记为最小化往返模式
                     SearchResponse.Clusters clusters = new SearchResponse.Clusters(
                         resolvedIndices.getLocalIndices(),
                         resolvedIndices.getRemoteClusterIndices(),
-                        true,
+                        true, // minimize_roundtrips = true
                         remoteClusterService::isSkipUnavailable
                     );
+
+                    // 如果只搜索远程集群（无本地分片），通知进度监听器
                     if (resolvedIndices.getLocalIndices() == null) {
                         // Notify the progress listener that a CCS with minimize_roundtrips is happening remote-only (no local shards)
                         task.getProgressListener()
                             .notifyListShards(Collections.emptyList(), Collections.emptyList(), clusters, false, timeProvider);
                     }
+
+                    // 执行跨集群远程归约
                     ccsRemoteReduce(
                         task,
                         parentTaskId,
@@ -448,14 +524,20 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
                         )
                     );
                 } else {
+                    // 路径3: 常规跨集群搜索 (CCS - Cross Cluster Search)
+                    // 当minimize_roundtrips=false时的传统搜索模式
+                    // 特点：完整的两阶段搜索，先收集分片信息，再执行搜索
                     final SearchContextId searchContext = resolvedIndices.getSearchContextId();
                     SearchResponse.Clusters clusters = new SearchResponse.Clusters(
                         resolvedIndices.getLocalIndices(),
                         resolvedIndices.getRemoteClusterIndices(),
-                        false,
+                        false, // minimize_roundtrips = false
                         remoteClusterService::isSkipUnavailable
                     );
 
+                    // ========== 第一阶段：收集搜索分片信息 ==========
+                    // 通过SearchShards API从各个远程集群获取分片信息
+                    // 这是传统CCS模式的关键步骤，用于确定哪些分片包含潜在匹配的数据
                     // TODO: pass parentTaskId
                     collectSearchShards(
                         rewritten.indicesOptions(),
@@ -469,12 +551,15 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
                         timeProvider,
                         transportService,
                         delegate.delegateFailureAndWrap((finalDelegate, searchShardsResponses) -> {
+                            // ========== 第二阶段：分析分片响应并构建搜索迭代器 ==========
+                            // 构建集群节点查找函数，用于后续分片路由
                             final BiFunction<String, String, DiscoveryNode> clusterNodeLookup = getRemoteClusterNodeLookup(
                                 searchShardsResponses
                             );
                             final Map<String, AliasFilter> remoteAliasFilters;
                             final List<SearchShardIterator> remoteShardIterators;
                             if (searchContext != null) {
+                                // Point-in-Time 搜索模式：使用预先保存的搜索上下文
                                 remoteAliasFilters = searchContext.aliasFilter();
                                 remoteShardIterators = getRemoteShardsIteratorFromPointInTime(
                                     searchShardsResponses,
@@ -483,6 +568,7 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
                                     resolvedIndices.getRemoteClusterIndices()
                                 );
                             } else {
+                                // 常规搜索模式：实时构建分片迭代器和别名过滤器
                                 remoteAliasFilters = new HashMap<>();
                                 for (SearchShardsResponse searchShardsResponse : searchShardsResponses.values()) {
                                     remoteAliasFilters.putAll(searchShardsResponse.getAliasFilters());
@@ -493,6 +579,8 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
                                     remoteAliasFilters
                                 );
                             }
+                            // ========== 第三阶段：执行实际的搜索操作 ==========
+                            // 调用executeSearch方法，开始真正的搜索执行
                             executeSearch(
                                 task,
                                 timeProvider,
@@ -511,10 +599,13 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
             }
         });
 
+        // ========== 特殊情况处理：Point-in-Time (PIT) 自动管理 ==========
         final SearchSourceBuilder source = original.source();
         final boolean isExplain = source != null && source.explain() != null && source.explain();
         if (shouldOpenPIT(source)) {
+            // 对于复杂检索器（compound retrievers），自动创建共享PIT以确保搜索一致性
             // disabling shard reordering for request
+            // 禁用分片重排序，确俜PIT的稳定性
             original.setPreFilterShardSize(Integer.MAX_VALUE);
             openPIT(client, original, searchService.getDefaultKeepAliveInMillis(), listener.delegateFailureAndWrap((delegate, resp) -> {
                 // We set the keep alive to -1 to indicate that we don't need the pit id in the response.
@@ -540,15 +631,21 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
                 executeRequest(task, original, pitListener, searchPhaseProvider);
             }));
         } else {
+            // ========== 5. 查询重写和优化阶段 ==========
+            // 这是查询分析的核心步骤，包括：
+            // 1. 查询DSL重写：将复杂查询转换为可执行的简单查询
+            // 2. 索引级优化：根据索引元数据优化查询
+            // 3. 日期数学解析：处理now-1d等时间表达式
+            // 4. 脚本参数编译：预编译脚本以提高性能
             Rewriteable.rewriteAndFetch(
                 original,
                 searchService.getRewriteContext(
-                    timeProvider::absoluteStartMillis,
-                    resolvedIndices,
-                    original.pointInTimeBuilder(),
-                    isExplain
+                    timeProvider::absoluteStartMillis,  // 时间上下文，用于解析"now"表达式
+                    resolvedIndices,                   // 索引解析结果，提供元数据信息
+                    original.pointInTimeBuilder(),     // PIT上下文（如果使用）
+                    isExplain                         // 是否是解释模式
                 ),
-                rewriteListener
+                rewriteListener                       // 重写完成后的回调监听器
             );
         }
     }
@@ -1214,6 +1311,29 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
     /**
      * Execute search locally and for all given remote shards.
      * Used when minimize_roundtrips=false or for local search.
+     *
+     * 搜索执行的核心方法 - executeSearch()
+     *
+     * 这个方法是整个搜索架构的核心，负责协调本地和远程搜索的执行。
+     * 它回答了用户提出的三个关键问题：
+     *
+     * 1. 如何分析查询语句：
+     *    - 查询重写和优化（Rewriteable.rewriteAndFetch已在上层完成）
+     *    - 构建AliasFilter进行权限和别名过滤
+     *    - 解析索引表达式和通配符
+     *    - 应用索引boost权重
+     *
+     * 2. 如何确定数据在哪个节点上：
+     *    - 通过OperationRouting.searchShards()获取分片路由信息
+     *    - 构建SearchShardIterator列表，包含每个分片的目标节点
+     *    - 合并本地和远程分片迭代器
+     *    - 使用连接查找函数建立到各节点的传输连接
+     *
+     * 3. 如何发起搜索：
+     *    - 创建SearchPhaseProvider来管理搜索阶段
+     *    - 根据搜索类型选择DFS_QUERY_THEN_FETCH或QUERY_THEN_FETCH
+     *    - 启动异步搜索执行流程
+     *    - 协调多个搜索阶段（query, fetch等）
      */
     private void executeSearch(
         SearchTask task,
@@ -1227,19 +1347,26 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
         SearchResponse.Clusters clusters,
         SearchPhaseProvider searchPhaseProvider
     ) {
+        // ========== 1. 初始化和配置验证 ==========
         if (searchRequest.allowPartialSearchResults() == null) {
             // No user preference defined in search request - apply cluster service default
+            // 如果用户未指定是否允许部分结果，使用集群默认设置
             searchRequest.allowPartialSearchResults(searchService.defaultAllowPartialSearchResults());
         }
 
         // TODO: I think startTime() should become part of ActionRequest and that should be used both for index name
         // date math expressions and $now in scripts. This way all apis will deal with now in the same way instead
         // of just for the _search api
+
+        // ========== 2. 查询语句分析和本地分片解析 ==========
+        // 这里回答"如何分析查询语句"的问题
         final List<SearchShardIterator> localShardIterators;
         final Map<String, AliasFilter> aliasFilter;
 
         final String[] concreteLocalIndices;
         if (resolvedIndices.getSearchContextId() != null) {
+            // Point-in-Time搜索模式：使用预先创建的搜索上下文
+            // 优势：确保搜索一致性，避免索引变化影响结果
             assert searchRequest.pointInTimeBuilder() != null;
             aliasFilter = resolvedIndices.getSearchContextId().aliasFilter();
             concreteLocalIndices = resolvedIndices.getLocalIndices() == null ? new String[0] : resolvedIndices.getLocalIndices().indices();
@@ -1252,14 +1379,22 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
                 searchRequest.allowPartialSearchResults()
             );
         } else {
+            // 常规搜索模式：实时解析索引和构建分片迭代器
+            // 这是大多数搜索请求使用的模式
             final Index[] indices = resolvedIndices.getConcreteLocalIndices();
             concreteLocalIndices = Arrays.stream(indices).map(Index::getName).toArray(String[]::new);
+
+            // 解析索引表达式（支持通配符、别名、日期数学表达式）
             final Set<ResolvedExpression> indicesAndAliases = indexNameExpressionResolver.resolveExpressions(
                 projectState.metadata(),
                 searchRequest.indices()
             );
+
+            // 构建别名过滤器，用于权限控制和查询优化
             aliasFilter = buildIndexAliasFilters(projectState, indicesAndAliases, indices);
             aliasFilter.putAll(remoteAliasMap);
+
+            // 获取本地分片迭代器，确定数据在哪些本地节点上
             localShardIterators = getLocalShardsIterator(
                 projectState,
                 searchRequest,
@@ -1268,6 +1403,7 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
                 concreteLocalIndices
             );
 
+            // 处理无匹配索引的特殊情况
             // localShardIterators is empty since there are no matching indices. In such cases,
             // we update the local cluster's status from RUNNING to SUCCESSFUL right away. Before
             // we attempt to do that, we must ensure that the local cluster was specified in the user's
@@ -1277,6 +1413,7 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
             if (localShardIterators.isEmpty()
                 && clusters != SearchResponse.Clusters.EMPTY
                 && clusters.getCluster(RemoteClusterAware.LOCAL_CLUSTER_GROUP_KEY) != null) {
+                // 如果本地没有匹配的分片，直接标记本地集群为成功状态
                 clusters.swapCluster(
                     RemoteClusterAware.LOCAL_CLUSTER_GROUP_KEY,
                     (alias, v) -> new SearchResponse.Cluster.Builder(v).setStatus(SearchResponse.Cluster.Status.SUCCESSFUL)
@@ -1291,10 +1428,17 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
                 );
             }
         }
+
+        // ========== 3. 节点定位和路由构建 ==========
+        // 这里回答"如何确定数据在哪个节点上"的问题
+
+        // 合并本地和远程分片迭代器，形成完整的搜索目标
         final List<SearchShardIterator> shardIterators = mergeShardsIterators(localShardIterators, remoteShardIterators);
 
+        // 检查分片数量限制，防止搜索过多分片导致性能问题
         failIfOverShardCountLimit(clusterService, shardIterators.size());
 
+        // 验证检查点等待参数（用于跨数据中心同步）
         if (searchRequest.getWaitForCheckpoints().isEmpty() == false) {
             if (remoteShardIterators.isEmpty() == false) {
                 throw new IllegalArgumentException("Cannot use wait_for_checkpoints parameter with cross-cluster searches.");
@@ -1303,10 +1447,13 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
             }
         }
 
+        // 解析索引boost权重，用于调整不同索引在搜索结果中的相关性得分
         Map<String, Float> concreteIndexBoosts = resolveIndexBoosts(searchRequest, projectState.cluster());
 
+        // 根据分片数量和搜索特性调整搜索类型（DFS vs QUERY_THEN_FETCH）
         adjustSearchType(searchRequest, shardIterators.size() == 1);
 
+        // 构建节点发现和连接查找系统
         final DiscoveryNodes nodes = projectState.cluster().nodes();
         BiFunction<String, String, Transport.Connection> connectionLookup = buildConnectionLookup(
             searchRequest.getLocalClusterAlias(),
@@ -1314,7 +1461,11 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
             remoteConnections,
             searchTransportService::getConnection
         );
+
+        // 选择异步执行器，根据索引类型（系统/普通）确定线程池
         final Executor asyncSearchExecutor = asyncSearchExecutor(concreteLocalIndices);
+
+        // 决定是否需要预过滤分片（can-match阶段优化）
         final boolean preFilterSearchShards = shouldPreFilterSearchShards(
             projectState,
             searchRequest,
@@ -1322,19 +1473,28 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
             localShardIterators.size() + remoteShardIterators.size(),
             defaultPreFilterShardSize
         );
+        // ========== 4. 启动搜索执行 ==========
+        // 这里回答"如何发起搜索"的问题
+
+        // 🔗 调用链跳转: executeSearch() → searchPhaseProvider.runNewSearchPhase()
+        // 下一层: AsyncSearchActionProvider.runNewSearchPhase() [第3层]
+        //
+        // 启动搜索阶段执行器，开始实际的搜索操作
+        // 这会创建相应的搜索阶段（如DfsQueryThenFetchAsyncAction或QueryThenFetchAsyncAction）
+        // 并协调整个搜索流程：can-match -> query -> fetch -> reduce
         searchPhaseProvider.runNewSearchPhase(
-            task,
-            searchRequest,
-            asyncSearchExecutor,
-            shardIterators,
-            timeProvider,
-            connectionLookup,
-            projectState.cluster(),
-            Collections.unmodifiableMap(aliasFilter),
-            concreteIndexBoosts,
-            preFilterSearchShards,
-            threadPool,
-            clusters
+            task,                                        // 搜索任务上下文
+            searchRequest,                               // 搜索请求参数
+            asyncSearchExecutor,                         // 异步执行器
+            shardIterators,                              // 分片迭代器（包含所有目标分片和节点信息）
+            timeProvider,                                // 时间提供器（用于超时和性能监控）
+            connectionLookup,                            // 连接查找函数（建立到各节点的传输连接）
+            projectState.cluster(),                      // 集群状态
+            Collections.unmodifiableMap(aliasFilter),    // 别名过滤器（权限和查询优化）
+            concreteIndexBoosts,                         // 索引boost权重
+            preFilterSearchShards,                       // 是否启用分片预过滤
+            threadPool,                                  // 线程池
+            clusters                                     // 集群信息（用于跨集群搜索状态跟踪）
         );
     }
 
@@ -1439,7 +1599,15 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
         return shards;
     }
 
+    /**
+     * 搜索阶段提供器接口
+     * 负责创建和管理搜索执行的各个阶段
+     */
     interface SearchPhaseProvider {
+        /**
+         * 启动新的搜索阶段执行
+         * 这是搜索架构中的核心方法，负责协调整个搜索流程
+         */
         void runNewSearchPhase(
             SearchTask task,
             SearchRequest searchRequest,
@@ -1456,6 +1624,10 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
         );
     }
 
+    /**
+     * 异步搜索操作提供器
+     * 实现SearchPhaseProvider接口，负责创建和管理异步搜索执行阶段
+     */
     private class AsyncSearchActionProvider implements SearchPhaseProvider {
         private final ActionListener<SearchResponse> listener;
 
@@ -1463,6 +1635,24 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
             this.listener = listener;
         }
 
+        /**
+         * 🎯 搜索执行调用链第3层 - AsyncSearchActionProvider.runNewSearchPhase()
+         *
+         * 【调用链位置】
+         * 2. TransportSearchAction.executeRequest()
+         * 3. AsyncSearchActionProvider.runNewSearchPhase() ← 当前位置
+         * 4. SearchQueryThenFetchAsyncAction.start() → 下一层
+         *
+         * 异步搜索阶段执行的核心方法
+         * 此方法实现了Elasticsearch的多阶段搜索架构：
+         * 1. Can-Match阶段（可选）：预过滤不匹配的分片
+         * 2. DFS阶段（可选）：收集全局词频统计信息
+         * 3. Query阶段：执行查询并获取文档ID和评分
+         * 4. Fetch阶段：获取文档内容和高亮信息
+         * 5. Reduce阶段：合并和排序结果
+         *
+         * 最终调用: searchPhase.start()
+         */
         @Override
         public void runNewSearchPhase(
             SearchTask task,
@@ -1478,8 +1668,12 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
             ThreadPool threadPool,
             SearchResponse.Clusters clusters
         ) {
+            // ========== 阶段 0：Can-Match 分片预过滤 ==========
             if (preFilter) {
+                // 在大量分片搜索中，先通过can-match API过滤掉不可能匹配的分片
+                // 这是一个重要的性能优化，可以显著减少需要搜索的分片数量
                 // only for aggs we need to contact shards even if there are no matches
+                // 对于聚合查询，即使没有匹配的文档也需要联系分片
                 boolean requireAtLeastOneMatch = searchRequest.source() != null && searchRequest.source().aggregations() != null;
                 CanMatchPreFilterSearchPhase.execute(
                     logger,
@@ -1497,17 +1691,18 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
                 )
                     .addListener(
                         listener.delegateFailureAndWrap(
+                            // Can-Match阶段完成后，使用过滤后的分片列表递归调用
                             (l, iters) -> runNewSearchPhase(
                                 task,
                                 searchRequest,
                                 executor,
-                                iters,
+                                iters,                    // 过滤后的分片迭代器
                                 timeProvider,
                                 connectionLookup,
                                 clusterState,
                                 aliasFilter,
                                 concreteIndexBoosts,
-                                false,
+                                false,                   // 禁用预过滤，防止无限递归
                                 threadPool,
                                 clusters
                             )
@@ -1515,27 +1710,35 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
                     );
                 return;
             }
+            // ========== 阶段准备：跨集群搜索进度监听 ==========
             // for synchronous CCS minimize_roundtrips=false, use the CCSSingleCoordinatorSearchProgressListener
             // (AsyncSearchTask will not return SearchProgressListener.NOOP, since it uses its own progress listener
             // which delegates to CCSSingleCoordinatorSearchProgressListener when minimizing roundtrips)
+            // 对于同步跨集群搜索（minimize_roundtrips=false），设置单一协调器进度监听器
             if (clusters.isCcsMinimizeRoundtrips() == false
                 && clusters.hasRemoteClusters()
                 && task.getProgressListener() == SearchProgressListener.NOOP) {
                 task.setProgressListener(new CCSSingleCoordinatorSearchProgressListener());
             }
+            // ========== 阶段准备：创建结果收集器 ==========
+            // 创建搜索结果收集器，用于管理和合并来自各个分片的搜索结果
             final SearchPhaseResults<SearchPhaseResult> queryResultConsumer = searchPhaseController.newSearchPhaseResults(
-                executor,
-                circuitBreaker,
-                task::isCancelled,
-                task.getProgressListener(),
-                searchRequest,
-                shardIterators.size(),
-                exc -> searchTransportService.cancelSearchTask(task, "failed to merge result [" + exc.getMessage() + "]")
+                executor,                              // 执行器，用于异步处理结果
+                circuitBreaker,                        // 熔断器，防止内存溢出
+                task::isCancelled,                     // 取消检查函数
+                task.getProgressListener(),            // 进度监听器
+                searchRequest,                         // 搜索请求
+                shardIterators.size(),                 // 预期的结果数量
+                exc -> searchTransportService.cancelSearchTask(task, "failed to merge result [" + exc.getMessage() + "]") // 失败回调
             );
             boolean success = false;
             try {
+                // ========== 阶段创建：选择搜索类型并创建相应的异步操作 ==========
                 final AbstractSearchAsyncAction<?> searchPhase;
                 if (searchRequest.searchType() == DFS_QUERY_THEN_FETCH) {
+                    // DFS (Distributed Frequency Search) + Query Then Fetch模式
+                    // 用于需要精确相关性计算的情况（如kNN搜索）
+                    // 阶段流程：DFS -> Query -> Fetch -> Reduce
                     searchPhase = new SearchDfsQueryThenFetchAsyncAction(
                         logger,
                         namedWriteableRegistry,
@@ -1555,6 +1758,9 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
                         client
                     );
                 } else {
+                    // Query Then Fetch模式（默认模式）
+                    // 用于大多数搜索场景，性能更好
+                    // 阶段流程：Query -> Fetch -> Reduce
                     assert searchRequest.searchType() == QUERY_THEN_FETCH : searchRequest.searchType();
                     searchPhase = new SearchQueryThenFetchAsyncAction(
                         logger,
@@ -1577,8 +1783,16 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
                     );
                 }
                 success = true;
+
+                // ========== 阶段启动：开始异步搜索执行 ==========
+                // 🔗 调用链跳转: runNewSearchPhase() → searchPhase.start()
+                // 下一层: AbstractSearchAsyncAction.start() [第4-5层]
+                //
+                // 启动搜索阶段，这会触发整个搜索流程的执行
+                // 从这里开始，搜索请求将被分发到各个分片所在的节点
                 searchPhase.start();
             } finally {
+                // 资源清理：如果初始化失败，确保关闭结果收集器
                 if (success == false) {
                     queryResultConsumer.close();
                 }

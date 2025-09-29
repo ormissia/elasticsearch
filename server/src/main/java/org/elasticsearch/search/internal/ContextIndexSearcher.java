@@ -58,6 +58,16 @@ import java.util.stream.Collectors;
 
 /**
  * Context-aware extension of {@link IndexSearcher}.
+ *
+ * 🎯 搜索执行调用链第14-16层 - ContextIndexSearcher
+ *
+ * 【Elasticsearch与Lucene交互的核心封装类】
+ * 这个类是Elasticsearch对Apache Lucene IndexSearcher的封装，
+ * 在保持Lucene原生搜索能力的同时，添加了ES特有功能：
+ * • 超时控制和取消机制
+ * • 并行搜索和分片处理
+ * • 聚合后处理逻辑
+ * • 性能监控和分析
  */
 public class ContextIndexSearcher extends IndexSearcher implements Releasable {
 
@@ -326,6 +336,22 @@ public class ContextIndexSearcher extends IndexSearcher implements Releasable {
     }
 
     @Override
+    /**
+     * 🎯 搜索执行调用链第14层 - ContextIndexSearcher.search(Query, CollectorManager)
+     *
+     * 【调用链位置】
+     * 13. QueryPhase.addCollectorsAndSearch()
+     * 14. ContextIndexSearcher.search(Query, CollectorManager) ← 当前位置
+     * 15. ContextIndexSearcher.search(Weight, CollectorManager, firstCollector) → 下一层
+     *
+     * ES与Lucene交互的第一个入口点，负责：
+     * 1. 创建第一个收集器(firstCollector)
+     * 2. 查询重写优化（根据是否需要评分）
+     * 3. 创建Lucene Weight对象
+     * 4. 调用内部search方法
+     *
+     * 最终调用: search(weight, collectorManager, firstCollector)
+     */
     public <C extends Collector, T> T search(Query query, CollectorManager<C, T> collectorManager) throws IOException {
         final C firstCollector = collectorManager.newCollector();
         // Take advantage of the few extra rewrite rules of ConstantScoreQuery when score are not needed.
@@ -344,6 +370,23 @@ public class ContextIndexSearcher extends IndexSearcher implements Releasable {
     /**
      * Same implementation as the default one in Lucene, with an additional call to postCollection in cased there are no segments.
      * The rest is a plain copy from Lucene.
+     */
+    /**
+     * 🎯 搜索执行调用链第15层 - ContextIndexSearcher.search(Weight, CollectorManager, firstCollector)
+     *
+     * 【调用链位置】
+     * 14. ContextIndexSearcher.search(Query, CollectorManager)
+     * 15. ContextIndexSearcher.search(Weight, CollectorManager, firstCollector) ← 当前位置
+     * 16. ContextIndexSearcher.search(LeafReaderContextPartition[], Weight, Collector) → 下一层
+     *
+     * 并行搜索协调器，负责：
+     * 1. 获取叶子分片(LeafSlice[])
+     * 2. 为每个分片创建收集器
+     * 3. 创建并行任务列表
+     * 4. 通过TaskExecutor并行执行搜索
+     * 5. 合并所有结果
+     *
+     * 最终调用: search(leaves, weight, collector) 对每个分片
      */
     private <C extends Collector, T> T search(Weight weight, CollectorManager<C, T> collectorManager, C firstCollector) throws IOException {
         LeafSlice[] leafSlices = getSlices();
@@ -385,10 +428,35 @@ public class ContextIndexSearcher extends IndexSearcher implements Releasable {
      * does not allow consuming them from a different thread.
      * 2) handles the ES TimeExceededException
      */
+    /**
+     * 🎯 搜索执行调用链第16层 - ContextIndexSearcher.search() → Lucene
+     *
+     * 【调用链位置】
+     * 15. ContextIndexSearcher.search(Weight, CollectorManager, firstCollector)
+     * 16. ContextIndexSearcher.search(LeafReaderContextPartition[], Weight, Collector) ← 当前位置
+     * 17. super.search() → 🎯 Apache Lucene IndexSearcher
+     *
+     * 📍 这是调用链的最后一层！
+     *
+     * 这个方法是ES到Lucene的最后一道关卡，负责：
+     * 1. 调用Lucene原生的IndexSearcher.search()方法
+     * 2. 处理ES特有的超时异常(TimeExceededException)
+     * 3. 执行聚合后处理逻辑(doAggregationPostCollection)
+     *
+     * 🎯 最终调用: super.search(leaves, weight, collector)
+     *     → Apache Lucene IndexSearcher 执行真正的搜索逻辑！
+     */
     @Override
     public void search(LeafReaderContextPartition[] leaves, Weight weight, Collector collector) throws IOException {
         boolean success = false;
         try {
+            // 🎯🎯🎯 调用链最终目的地！调用Lucene原生搜索 🎯🎯🎯
+            // 这里调用的是 Apache Lucene 的 org.apache.lucene.search.IndexSearcher.search()
+            // 从这里开始执行真正的：
+            // • 倒排索引查找
+            // • 文档评分计算
+            // • 结果收集和排序
+            // • TopDocs生成
             super.search(leaves, weight, collector);
             success = true;
         } catch (@SuppressWarnings("unused") TimeExceededException e) {

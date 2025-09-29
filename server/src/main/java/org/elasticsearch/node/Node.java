@@ -425,32 +425,58 @@ public class Node implements Closeable {
         }
         // ============= 等待初始集群状态完成 =============
 
+        // ============= HTTP服务器启动阶段 =============
+        // 启动HTTP REST API服务器，使节点能够接收来自客户端的HTTP请求
+        // 时机：在集群发现完成后启动，确保节点已经加入集群
         injector.getInstance(HttpServerTransport.class).start();
 
+        // ============= 端口文件写入阶段 =============
+        // 如果配置了写入端口文件设置，则将各种服务的绑定端口信息写入文件
+        // 目的：便于外部工具（监控、负载均衡器等）动态发现服务端口，特别是在容器环境中
         if (WRITE_PORTS_FILE_SETTING.get(settings())) {
+            // 写入传输层端口文件（节点间通信端口，默认9300）
             TransportService transport = injector.getInstance(TransportService.class);
             writePortsFile("transport", transport.boundAddress());
+
+            // 写入HTTP端口文件（REST API端口，默认9200）
             HttpServerTransport http = injector.getInstance(HttpServerTransport.class);
             writePortsFile("http", http.boundAddress());
 
+            // 如果启用了就绪检查服务，写入就绪检查端口文件
+            // 用于Kubernetes等容器编排平台的健康检查
             if (ReadinessService.enabled(environment)) {
                 ReadinessService readiness = injector.getInstance(ReadinessService.class);
                 readiness.addBoundAddressListener(address -> writePortsFile("readiness", address));
             }
 
+            // 如果启用了远程集群服务，写入远程集群端口文件
+            // 用于跨集群搜索功能的专用端口
             if (RemoteClusterPortSettings.REMOTE_CLUSTER_SERVER_ENABLED.get(environment.settings())) {
                 writePortsFile("remote_cluster", transport.boundRemoteAccessAddress());
             }
         }
 
+        // ============= 监控和指标服务启动阶段 =============
+        // 启动节点级别的指标收集服务（CPU、内存、网络等系统指标）
         injector.getInstance(NodeMetrics.class).start();
+        // 启动索引级别的指标收集服务（索引大小、文档数量、搜索性能等）
         injector.getInstance(IndicesMetrics.class).start();
+        // 启动定期健康状态日志记录服务，用于监控节点健康状况
         injector.getInstance(HealthPeriodicLogger.class).start();
 
+        // ============= 启动完成日志记录 =============
+        // 记录节点启动完成的日志，包含节点名称、ID、IP地址、端口等关键信息
+        // 日志示例：started {node-1}{abc123}{127.0.0.1}{127.0.0.1:9300}{ml.enabled=true}
         logger.info("started {}", transportService.getLocalNode());
 
+        // ============= 插件启动通知阶段 =============
+        // 通知所有实现了ClusterPlugin接口的插件：节点已完全启动
+        // 插件可以在此时执行节点启动后的初始化逻辑（如安全检查、额外服务启动等）
         pluginsService.filterPlugins(ClusterPlugin.class).forEach(ClusterPlugin::onNodeStarted);
 
+        // ============= 启动流程完成 =============
+        // 返回节点实例，支持链式调用，标志着节点从启动阶段正式进入运行阶段
+        // 此时节点已完全就绪，可以接收和处理客户端请求
         return this;
     }
 

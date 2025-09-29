@@ -663,6 +663,21 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
     /**
      * Try to load the query results from the cache or execute the query phase directly if the cache cannot be used.
      */
+    /**
+     * 🎯 搜索执行调用链第10层 - SearchService.loadOrExecuteQueryPhase()
+     *
+     * 【调用链位置】
+     * 9. SearchService.executeQueryPhase() [私有方法]
+     * 10. SearchService.loadOrExecuteQueryPhase() ← 当前位置
+     * 11. QueryPhase.execute() → 下一层
+     *
+     * 这个方法是SearchService到QueryPhase的连接点，负责：
+     * 1. 检查是否可以使用缓存
+     * 2. 冰结SearchContext防止修改
+     * 3. 调用QueryPhase.execute()执行真正的Lucene搜索
+     *
+     * 最终调用: QueryPhase.execute(context)
+     */
     private void loadOrExecuteQueryPhase(final ShardSearchRequest request, final SearchContext context) throws Exception {
         final boolean canCache = IndicesService.canCache(request, context);
         context.getSearchExecutionContext().freezeContext();
@@ -673,6 +688,23 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
         }
     }
 
+    /**
+     * 🎯 搜索执行调用链第8层 - SearchService.executeQueryPhase() [Handler处理器]
+     *
+     * 【调用链位置】
+     * 6. SearchTransportService.sendExecuteQuery()
+     * 7. [网络传输到目标分片节点]
+     * 8. SearchService.executeQueryPhase()        ← 当前位置
+     * 9. SearchService.loadOrExecuteQueryPhase() → 下一层
+     *
+     * 这是在TransportService中注册的Handler处理器：
+     * transportService.registerRequestHandler(
+     *     QUERY_ACTION_NAME, // "indices:data/read/search[phase/query]"
+     *     (request, channel, task) -> searchService.executeQueryPhase(...)
+     * )
+     *
+     * 最终调用: executeQueryPhase(私有方法) → loadOrExecuteQueryPhase()
+     */
     public void executeQueryPhase(ShardSearchRequest request, CancellableTask task, ActionListener<SearchPhaseResult> listener) {
         assert request.canReturnNullResponseIfMatchNoDocs() == false || request.numberOfShards() > 1
             : "empty responses require more than one shard";
@@ -860,6 +892,22 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
      * The returned {@link SearchPhaseResult} will have had its ref count incremented by this method.
      * It is the responsibility of the caller to ensure that the ref count is correctly decremented
      * when the object is no longer needed.
+     */
+    /**
+     * 🎯 搜索执行调用链第9层 - SearchService.executeQueryPhase() [私有方法]
+     *
+     * 【调用链位置】
+     * 8. SearchService.executeQueryPhase() [Handler处理器]
+     * 9. SearchService.executeQueryPhase() [私有方法] ← 当前位置
+     * 10. SearchService.loadOrExecuteQueryPhase() → 下一层
+     *
+     * 这个方法负责：
+     * 1. 创建或获取ReaderContext
+     * 2. 创建SearchContext
+     * 3. 调用loadOrExecuteQueryPhase执行实际的查询
+     * 4. 处理单分片优化（直接执行Fetch）
+     *
+     * 最终调用: loadOrExecuteQueryPhase(request, context)
      */
     private SearchPhaseResult executeQueryPhase(ShardSearchRequest request, CancellableTask task) throws Exception {
         final ReaderContext readerContext = createOrGetReaderContext(request);
